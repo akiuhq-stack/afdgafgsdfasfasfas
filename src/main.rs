@@ -103,50 +103,53 @@ mod webshell_exploit;
 use anyhow::Result;
 
 fn main() -> Result<()> {
-    // Catch panic BoringSSL (cipher incompatibles)
-    std::panic::set_hook(Box::new(|panic_info| {
+    let main_thread_id = std::thread::current().id();
+
+    std::panic::set_hook(Box::new(move |panic_info| {
         let payload = panic_info.payload();
-        
-        // Vérifier si c'est l'erreur BoringSSL CBC
-        if let Some(s) = payload.downcast_ref::<&str>() {
-            if s.contains("EVP_CIPHER_CTX_mode") || s.contains("CIPH_CBC_MODE") {
-                eprintln!("⚠️  Warning: Site incompatible (TLS cipher CBC) - Skipped");
-                return; // Ignorer silencieusement
-            }
-        } else if let Some(s) = payload.downcast_ref::<String>() {
-            if s.contains("EVP_CIPHER_CTX_mode") || s.contains("CIPH_CBC_MODE") {
-                eprintln!("⚠️  Warning: Site incompatible (TLS cipher CBC) - Skipped");
-                return;
-            }
+
+        // Worker thread + cipher CBC BoringSSL : le TUI continue, on n'écrit qu'une ligne.
+        let is_boring = payload
+            .downcast_ref::<&str>()
+            .is_some_and(|s| s.contains("EVP_CIPHER_CTX_mode") || s.contains("CIPH_CBC_MODE"))
+            || payload
+                .downcast_ref::<String>()
+                .is_some_and(|s| s.contains("EVP_CIPHER_CTX_mode") || s.contains("CIPH_CBC_MODE"));
+
+        if is_boring {
+            eprintln!("⚠️  Warning: site incompatible (TLS cipher CBC) - skipped");
+            return;
         }
-        
-        // Autres panics : afficher normalement
+
+        // Panic hors BoringSSL : si on est sur le thread principal, le terminal est
+        // encore en mode raw/alternate screen — il faut le restaurer avant d'écrire.
+        if std::thread::current().id() == main_thread_id {
+            ratatui::restore();
+        }
+
         eprintln!("\n================================================================================");
-        eprintln!("PANIC: {:?}", panic_info);
+        eprintln!("PANIC: {panic_info:?}");
         eprintln!("================================================================================");
     }));
-    
+
     let args: Vec<String> = std::env::args().collect();
 
     if args.get(1).is_some_and(|a| a == "--version" || a == "-V") {
         println!("leakd {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    
+
     let result = app::run_tui();
-    
-    // Si erreur ou panic, garder la console ouverte sur Windows
+
     if result.is_err() {
         #[cfg(target_os = "windows")]
         {
-            eprintln!("\n================================================================================");
-            eprintln!("Le programme s'est arrêté avec une erreur.");
-            eprintln!("================================================================================");
-            eprintln!("\nAppuyez sur Entrée pour fermer cette fenêtre...");
+            eprintln!("\nLe programme s'est arrêté avec une erreur.");
+            eprintln!("Appuyez sur Entrée pour fermer cette fenêtre...");
             let mut input = String::new();
             let _ = std::io::stdin().read_line(&mut input);
         }
     }
-    
+
     result
 }

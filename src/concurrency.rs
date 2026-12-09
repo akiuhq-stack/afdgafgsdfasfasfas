@@ -41,15 +41,42 @@ impl ConcurrencyControl {
             .or_insert_with(|| Arc::new(Semaphore::new(per_host_limit)))
             .clone();
 
-        // Acquérir le permit sans timeout - si ça bloque, c'est qu'il y a vraiment trop
-        // de concurrence sur cet host. CRITIQUE: le permit DOIT être acquis sinon on a
-        // une fuite de concurrency (throttle acquis mais pas per-host).
-        let host_permit = host_sem.acquire_owned().await.ok();
+        // Acquérir le permit avec timeout de 60s pour éviter blocage infini
+        // Si timeout, on continue quand même mais sans permit per-host
+        let host_permit = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            host_sem.acquire_owned()
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok());
 
         ConcurrencyGuard {
             _throttle: throttle,
             _host_permit: host_permit,
         }
+    }
+
+    pub fn try_acquire(&self, host: &str) -> Option<ConcurrencyGuard> {
+        // Essayer d'acquérir le throttle global
+        let throttle = crate::autoscale::try_acquire_throttle(&self.scaler, &self.in_flight)?;
+
+        let per_host_limit = self.scaler.get_per_host();
+        
+        // Récupérer ou créer le sémaphore pour cet hôte
+        let host_sem = self
+            .per_host
+            .entry(host.to_string())
+            .or_insert_with(|| Arc::new(Semaphore::new(per_host_limit)))
+            .clone();
+
+        // Essayer d'acquérir le permit per-host (non-bloquant)
+        let host_permit = host_sem.try_acquire_owned().ok();
+
+        Some(ConcurrencyGuard {
+            _throttle: throttle,
+            _host_permit: host_permit,
+        })
     }
 }
 

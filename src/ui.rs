@@ -253,9 +253,9 @@ fn draw_scanning(frame: &mut Frame, area: Rect, app: &App) {
         // Block 1 : Compteurs principaux
         let stats_text = format!(
             "URLs: {}/{}   Vulnérables: {}   Credentials: {}   Timeouts: {}\n\
-             {:.1} req/s   {:.1} vérifiés/s   Échecs: {}",
-            stats.requests, job.total_urls, stats.vulnerable, stats.credentials, stats.timeouts,
-            stats.requests_per_s, stats.processed_per_s, stats.failed
+             {:.1} URLs/s   Échecs: {}",
+            stats.urls_processed, job.total_urls, stats.vulnerable, stats.credentials, stats.timeouts,
+            stats.processed_per_s, stats.failed
         );
         let stats_block = Paragraph::new(stats_text)
             .alignment(Alignment::Center)

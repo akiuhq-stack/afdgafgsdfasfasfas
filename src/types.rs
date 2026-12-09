@@ -1,5 +1,7 @@
 //! Types centralisés — newtypes, enums, structures partagées
 
+#![allow(dead_code)]
+
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 

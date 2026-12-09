@@ -170,23 +170,48 @@ impl Clone for AutoScaler {
     }
 }
 
-pub struct ThrottleGuard(Arc<AtomicU64>);
+pub struct ThrottleGuard {
+    counter: Arc<AtomicU64>,
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
 
 impl ThrottleGuard {
-    pub fn new(counter: Arc<AtomicU64>) -> Self {
-        counter.fetch_add(1, Ordering::Relaxed);
-        Self(counter)
+    pub fn new(counter: Arc<AtomicU64>, permit: Option<tokio::sync::OwnedSemaphorePermit>) -> Self {
+        // N'incrémenter que si permit obtenu
+        if permit.is_some() {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+        Self { 
+            counter,
+            _permit: permit,
+        }
     }
 }
 
 impl Drop for ThrottleGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        // Ne décrémenter que si on avait un permit
+        if self._permit.is_some() {
+            self.counter.fetch_sub(1, Ordering::Relaxed);
+        }
+        // Le permit sera automatiquement droppé et relâchera le sémaphore
     }
 }
 
 pub async fn acquire_throttle(scaler: &AutoScaler, in_flight: &Arc<AtomicU64>) -> ThrottleGuard {
-    // Utiliser acquire bloquant classique - le try_acquire en loop consomme 100% CPU !
-    let _permit = scaler.get_throttle_sem().acquire().await.ok();
-    ThrottleGuard::new(Arc::clone(in_flight))
+    // Acquérir avec OwnedSemaphorePermit pour éviter les lifetime issues
+    let permit = scaler.get_throttle_sem().clone().acquire_owned().await.ok();
+    
+    ThrottleGuard::new(Arc::clone(in_flight), permit)
+}
+
+pub fn try_acquire_throttle(scaler: &AutoScaler, in_flight: &Arc<AtomicU64>) -> Option<ThrottleGuard> {
+    // Version non-bloquante
+    let permit = scaler.get_throttle_sem().clone().try_acquire_owned().ok();
+    
+    if permit.is_some() {
+        Some(ThrottleGuard::new(Arc::clone(in_flight), permit))
+    } else {
+        None
+    }
 }

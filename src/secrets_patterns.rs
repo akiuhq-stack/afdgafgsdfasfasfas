@@ -1,5 +1,7 @@
 //! Secret patterns table — données pures, source unique des motifs
 
+#![allow(dead_code)]
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum Strength {

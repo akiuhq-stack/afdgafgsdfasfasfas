@@ -1,5 +1,7 @@
 //! Déduplication via blake3 hash, stockage DashSet thread-safe
 
+#![allow(dead_code)]
+
 use blake3::Hasher;
 use dashmap::DashSet;
 use std::sync::Arc;

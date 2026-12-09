@@ -1,5 +1,7 @@
 //! État RAM avec compteurs AtomicU64 alignés (pas de RwLock)
 
+#![allow(dead_code)]
+
 use crate::dedup::{DedupSet, Hash};
 use crate::errors::StateError;
 use crate::types::UrlId;
@@ -26,6 +28,8 @@ pub struct Checkpoint {
     pub urls_failed: u64,
     pub credentials_found: u64,
     pub hosts_vulnerable: u64,
+    #[serde(default)]
+    pub urls_processed: u64,
 }
 
 /// Compteur aligné pour éviter false-sharing
@@ -74,6 +78,11 @@ pub struct State {
     /// hôtes simplement traités avec succès, pas ceux où un secret a été trouvé).
     vulnerable_found: AlignedCounter,
 
+    /// URLs réellement consommées par un worker. Indispensable pour une progression
+    /// exacte : `total_urls` compte des lignes d'entrée, alors que `verified/timeout/
+    /// failed` sont des verdicts PAR HÔTE et ne peuvent pas servir de numérateur.
+    urls_processed: AlignedCounter,
+
     /// Verdict terminal unique par hôte (verified XOR timeout XOR failed) : le
     /// premier enregistré gagne. Remplace 3 `DashSet` séparées qui permettaient à un
     /// même hôte d'être compté dans plusieurs catégories à la fois — par exemple une
@@ -107,6 +116,7 @@ impl State {
             urls_verified: AlignedCounter::new(),
             urls_timeout: AlignedCounter::new(),
             urls_failed: AlignedCounter::new(),
+            urls_processed: AlignedCounter::new(),
             credentials_found: AlignedCounter::new(),
             vulnerable_found: AlignedCounter::new(),
             hosts_terminal: DashSet::new(),
@@ -188,6 +198,14 @@ impl State {
         self.vulnerable_found.get()
     }
 
+    pub fn inc_url_processed(&self) {
+        self.urls_processed.inc();
+    }
+
+    pub fn get_urls_processed(&self) -> u64 {
+        self.urls_processed.get()
+    }
+
     /// Incrémente le compteur verified uniquement si c'est le premier verdict
     /// terminal enregistré pour ce host (verified/timeout/failed sont mutuellement
     /// exclusifs désormais, cf. commentaire sur `hosts_terminal`).
@@ -244,6 +262,7 @@ impl State {
             urls_verified: self.urls_verified.get(),
             urls_timeout: self.urls_timeout.get(),
             urls_failed: self.urls_failed.get(),
+            urls_processed: self.urls_processed.get(),
             credentials_found: self.credentials_found.get(),
             hosts_vulnerable: self.vulnerable_found.get(),
         };
@@ -275,6 +294,7 @@ impl State {
                         self.urls_verified.set(cp.urls_verified);
                         self.urls_timeout.set(cp.urls_timeout);
                         self.urls_failed.set(cp.urls_failed);
+                        self.urls_processed.set(cp.urls_processed);
                         self.credentials_found.set(cp.credentials_found);
                         self.vulnerable_found.set(cp.hosts_vulnerable);
                         Ok(Some(cp))

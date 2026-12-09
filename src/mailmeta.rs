@@ -1,5 +1,7 @@
 //! Mail metadata — SPF, DKIM, DMARC, DNSBL parsing complet
 
+#![allow(dead_code)]
+
 use crate::errors::ValidationError;
 
 #[derive(Debug, Clone, Default)]

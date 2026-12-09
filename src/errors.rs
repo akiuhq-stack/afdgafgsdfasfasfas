@@ -1,5 +1,7 @@
 //! Taxonomie d'erreurs par catégorie — Retryable, Soft, Fatal
 
+#![allow(dead_code)]
+
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

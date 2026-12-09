@@ -31,8 +31,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 
-const CHANNEL_SIZE: usize = 65_536;   // 64k
-const NUM_WORKERS: usize = 384;       // 384 workers (+50%)
+const NUM_WORKERS: usize = 128;        // 128 workers comme grah
 
 /// Nombre d'URLs sondées au démarrage (bissection réseau).
 const PROBE_SAMPLES: u64 = 30;
@@ -125,8 +124,10 @@ impl Pipeline {
     pub async fn run(mut self, input_file: PathBuf) -> anyhow::Result<()> {
         let _start = Instant::now();
 
-        let (tx, rx) = async_channel::bounded::<(String, u8)>(CHANNEL_SIZE);
-        let tx_crawl = tx.clone();
+        // UNBOUNDED pour que le producer ne bloque JAMAIS
+        let (tx, rx) = async_channel::unbounded::<(String, u8)>();
+        // Ne PAS cloner tx - utiliser Arc pour partager la même référence
+        let tx_crawl = Arc::new(tx);
 
         // === VALIDATION WORKERS ===
         let (tx_validate, rx_validate) = async_channel::bounded::<Finding>(CHANNEL_CAP_VALIDATE);
@@ -134,8 +135,9 @@ impl Pipeline {
 
         let producer_handle = {
             let cancel = self.cancel_token.clone();
+            let tx_producer = Arc::clone(&tx_crawl);
             thread::spawn(move || {
-                producer_loop(input_file, tx, cancel);
+                producer_loop(input_file, tx_producer, cancel);
             })
         };
 
@@ -171,7 +173,8 @@ impl Pipeline {
             let hosts_joomla_done = Arc::clone(&self.hosts_joomla_done);
             let hosts_metadata_done = Arc::clone(&self.hosts_metadata_done);
             let js_pages = Arc::clone(&self.js_pages_per_domain);
-            let tx_crawl_worker = tx_crawl.clone();
+            // Partager la même référence Arc au lieu de cloner le sender
+            let tx_crawl_worker = Arc::clone(&tx_crawl);
             let logger = Arc::clone(&self.logger);
             let validation_tx = tx_validate.clone();
             let checker_state = Arc::clone(&self.checker_state);
@@ -203,7 +206,9 @@ impl Pipeline {
 
         let _ = tokio::task::spawn_blocking(move || producer_handle.join()).await;
 
-        drop(tx_crawl);
+        // Producer fini = toutes URLs envoyées dans le canal
+        // Maintenant drop TOUTES les références au sender pour fermer le canal
+        drop(tx_crawl);  // Drop notre référence Arc
         drop(tx_validate);
 
         while workers.join_next().await.is_some() {}
@@ -231,7 +236,7 @@ impl Pipeline {
 /// Producer : lit le fichier ligne par ligne, profondeur 0.
 fn producer_loop(
     path: PathBuf,
-    tx: async_channel::Sender<(String, u8)>,
+    tx: Arc<async_channel::Sender<(String, u8)>>,
     cancel: tokio_util::sync::CancellationToken,
 ) {
     let file = match File::open(&path) {
@@ -271,16 +276,9 @@ async fn validation_worker_loop(
     cancel: tokio_util::sync::CancellationToken,
 ) {
     loop {
-        // Timeout court pour garder les workers actifs
-        let result = tokio::time::timeout(
-            Duration::from_millis(50),
-            rx.recv()
-        ).await;
-        
-        let finding = match result {
-            Ok(Ok(f)) => f,
-            Ok(Err(_)) => break, // Channel fermé
-            Err(_) => continue,  // Timeout - retry pour garder le worker actif
+        let finding = match rx.recv().await {
+            Ok(f) => f,
+            Err(_) => break,
         };
 
         if cancel.is_cancelled() {
@@ -367,7 +365,7 @@ async fn worker_loop(
     hosts_joomla_done: Arc<DashSet<String>>,
     hosts_metadata_done: Arc<DashSet<String>>,
     js_pages: Arc<dashmap::DashMap<String, AtomicU64>>,
-    tx_crawl: async_channel::Sender<(String, u8)>,
+    tx_crawl: Arc<async_channel::Sender<(String, u8)>>,
     logger: Arc<Logger>,
     validation_tx: async_channel::Sender<Finding>,
     checker_state: Arc<validate_live::CheckerState>,
@@ -442,6 +440,15 @@ async fn worker_loop(
             host: host.clone(),
             depth,
         });
+
+        // Incrémenter le compteur dès qu'on commence à traiter l'URL
+        state.inc_url_processed();
+        
+        // Log de debug périodique
+        let urls_proc = state.get_urls_processed();
+        if urls_proc % 50 == 0 {
+            logger.info(format!("[PROGRESS] {} URLs démarrées", urls_proc));
+        }
 
         // Bissection réseau sur les premières URLs seulement.
         if depth == 0 && PROBED.fetch_add(1, Ordering::Relaxed) < PROBE_SAMPLES {
@@ -583,8 +590,19 @@ async fn process_url_with_concurrency(
                 break;
             }
 
-            let Some(joined) = set.join_next().await else { break };
-            let Ok((full_url, result)) = joined else { continue };
+            // TIMEOUT sur join_next pour ne pas bloquer indéfiniment
+            let joined = tokio::time::timeout(
+                Duration::from_secs(10),
+                set.join_next()
+            ).await;
+            
+            let Some(Ok((full_url, result))) = joined.ok().flatten() else { 
+                // Timeout ou erreur - abort et continue
+                if set.is_empty() {
+                    break;
+                }
+                continue; 
+            };
 
             match result {
                 Ok(resp) => {
@@ -748,9 +766,13 @@ async fn process_url_with_concurrency(
         
         // === ÉTAGE 2.1 : Test direct métadonnées cloud ===
         if hosts_metadata_done.insert(host.to_string()) {
-            // Acquérir permit pour respecter PER_HOST_CONCURRENCY
-            let _permit = concurrency.acquire(host).await;
+            // Acquérir permit pour respecter PER_HOST_CONCURRENCY avec timeout rapide
+            let _permit = tokio::time::timeout(
+                Duration::from_secs(5),
+                concurrency.acquire(host)
+            ).await;
             
+            // Si timeout, on continue quand même sans permit plutôt que bloquer
             if let Ok(findings) = crate::ssrf::test_direct_metadata(pool, host).await {
                 for (url, body) in findings {
                     emit_finding(
@@ -815,8 +837,19 @@ async fn process_url_with_concurrency(
                 break;
             }
 
-            let Some(joined) = set.join_next().await else { break };
-            let Ok((item_url, result)) = joined else { continue };
+            // TIMEOUT sur join_next pour ne pas bloquer indéfiniment
+            let joined = tokio::time::timeout(
+                Duration::from_secs(10),
+                set.join_next()
+            ).await;
+            
+            let Some(Ok((item_url, result))) = joined.ok().flatten() else { 
+                // Timeout ou erreur - abort et continue
+                if set.is_empty() {
+                    break;
+                }
+                continue; 
+            };
 
             match result {
                 Ok(resp) => {
@@ -1057,7 +1090,24 @@ async fn fetch_baseline(
     let hex8 = format!("{:08x}", rand::random::<u32>());
     let url = format!("{base}/zz-{hex8}");
 
-    let _permit = concurrency.acquire(host).await;
+    // Acquisition avec timeout de 5s (rapide)
+    let _permit = {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match concurrency.try_acquire(host) {
+                Some(p) => break p,
+                None => {
+                    if tokio::time::Instant::now() >= deadline {
+                        // Timeout - skip baseline
+                        return None;
+                    }
+                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
+    };
+    
     if let Ok(resp) = waf::fetch_with_variants(pool, &url).await {
         let text = resp.text().unwrap_or_default();
         let title = extract_title(&text);
@@ -1129,7 +1179,26 @@ pub(crate) async fn fetch_limited_with_headers(
     url: &str,
     headers: &[(&str, &str)],
 ) -> Result<FetchResponse, FetchError> {
-    let permit = concurrency.acquire(host).await;
+    // Acquisition avec timeout de 5s seulement (pas 30s)
+    // Si pas de permit après 5s, skip cette URL
+    let permit = {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match concurrency.try_acquire(host) {
+                Some(p) => break p,
+                None => {
+                    if tokio::time::Instant::now() >= deadline {
+                        // Timeout rapide - skip cette URL
+                        return Err(FetchError::ConnectTimeout);
+                    }
+                    // Yield plus souvent pour être réactif
+                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
+    };
+    
     let started = std::time::Instant::now();
     
     // Utiliser fetch_with_variants_and_headers pour combiner WAF bypass + headers
@@ -1152,7 +1221,22 @@ pub(crate) async fn fetch_limited_with_headers(
     drop(permit);
     tokio::time::sleep(delay).await;
     
-    let permit2 = concurrency.acquire(host).await;
+    // Deuxième acquisition avec timeout rapide aussi
+    let permit2 = {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match concurrency.try_acquire(host) {
+                Some(p) => break p,
+                None => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(FetchError::ConnectTimeout);
+                    }
+                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
+    };
     let started2 = std::time::Instant::now();
     
     let second = waf::fetch_with_variants_and_headers(pool, url, headers).await;

@@ -1,5 +1,7 @@
 //! Scoring de secrets — pondération finale basée sur validation et famille + quotas
 
+#![allow(dead_code)]
+
 use crate::mailmeta::MailHealth;
 use crate::quota::AggregatedQuota;
 use crate::types::{Secret, Severity};

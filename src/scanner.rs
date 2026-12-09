@@ -19,10 +19,6 @@ use crate::state::State;
 use crate::logger::Logger;
 use crate::concurrency::ConcurrencyControl;
 
-// `ScanProgress` n'a plus de champ `logger` : il n'était jamais renseigné (toujours
-// `None`, cf. `Default` ci-dessous dans l'ancienne version) — le logger réel est créé
-// dans `run_pipeline_scan` et passé directement au `Pipeline`, sans jamais passer par
-// cette struct. Champ mort supprimé plutôt que câblé : rien ne le lisait (§6-E point 15).
 pub struct ScanProgress {
     pub state: OnceCell<Arc<State>>,
     pub concurrency: OnceCell<ConcurrencyControl>,
@@ -57,24 +53,16 @@ pub struct ScanStats {
     pub timeout_rate: f64,
     pub p95_ms: u64,
     pub in_flight: u64,
+    pub urls_processed: u64,
 }
 
 pub enum ScanOutcome {
     Done { elapsed: Duration, vulnerable: u64 },
-    /// Jamais construit : contrairement à `count::CountOutcome::Cancelled`,
-    /// `run_pipeline_scan` ne vérifie pas `progress.cancel`/`progress.token` pour
-    /// retourner ce variant explicitement — l'annulation se propage via le
-    /// `CancellationToken` jusqu'à ce que `Pipeline::run` retourne naturellement, et
-    /// le résultat est alors rapporté comme `Done` (avec des compteurs partiels).
-    /// Documenté mort dans AUDIT.md plutôt que câblé : changer ce comportement
-    /// dépasse les 21 points du catalogue.
     #[allow(dead_code)]
     Cancelled,
 }
 
 pub struct ScanJob {
-    /// Jamais relu après `spawn` (seul `worker_path`, le clone utilisé par le thread,
-    /// l'est) — gardé pour un futur affichage ("scan de {path}"). Documenté mort.
     #[allow(dead_code)]
     pub path: PathBuf,
     #[allow(dead_code)]
@@ -85,8 +73,56 @@ pub struct ScanJob {
     pub cancelling: bool,
     rx: Receiver<Result<ScanOutcome>>,
     sampled_at: Instant,
-    prev_processed: u64,
+    prev_processed_urls: u64,
     prev_requests: u64,
+    stall_detector: StallDetector,
+}
+
+struct StallDetector {
+    last_progress: u64,
+    stall_since: Option<Instant>,
+    stall_threshold: Duration,
+    min_progress_threshold: u64,
+}
+
+impl StallDetector {
+    fn new() -> Self {
+        Self {
+            last_progress: 0,
+            stall_since: None,
+            stall_threshold: Duration::from_secs(180), // 180s sans progrès (3 minutes) pour tolérer les lenteurs réseau
+            min_progress_threshold: 10, // Au moins 10 URLs doivent être traitées avant de surveiller
+        }
+    }
+    
+    fn check(&mut self, current_progress: u64) -> bool {
+        // Ne pas surveiller avant d'avoir traité un minimum d'URLs
+        if current_progress < self.min_progress_threshold {
+            self.last_progress = current_progress;
+            return false;
+        }
+
+        if current_progress > self.last_progress {
+            self.last_progress = current_progress;
+            self.stall_since = None;
+            false
+        } else {
+            if self.stall_since.is_none() {
+                self.stall_since = Some(Instant::now());
+            }
+            
+            if let Some(since) = self.stall_since {
+                let stalled = since.elapsed() > self.stall_threshold;
+                if stalled {
+                    eprintln!("[WATCHDOG] Stall détecté: {} URLs traitées, bloqué depuis {:?}",
+                        current_progress, since.elapsed());
+                }
+                stalled
+            } else {
+                false
+            }
+        }
+    }
 }
 
 impl ScanJob {
@@ -114,8 +150,9 @@ impl ScanJob {
             cancelling: false,
             rx,
             sampled_at: Instant::now(),
-            prev_processed: 0,
+            prev_processed_urls: 0,
             prev_requests: 0,
+            stall_detector: StallDetector::new(),
         })
     }
 
@@ -134,48 +171,58 @@ impl ScanJob {
         let credentials = state.get_credentials();
         let vulnerable = state.get_vulnerable();
         
-        // Total de requêtes terminées
         let requests_done = verified + timeout + failed;
+        let processed_urls = state.get_urls_processed();
+
+        // Watchdog : surveiller urls_processed (URLs commencées) au lieu de requests_done (URLs terminées)
+        if self.stall_detector.check(processed_urls) && !self.cancelling {
+            eprintln!("[WATCHDOG] Scanner bloqué détecté - force restart");
+            eprintln!("[WATCHDOG] Stats: verified={}, timeout={}, failed={}, urls_processed={}", 
+                verified, timeout, failed, processed_urls);
+            eprintln!("[WATCHDOG] Concurrency: limit={}, in_flight={}, timeout_rate={:.1}%, p95={}ms",
+                self.stats.concurrency_limit, self.stats.in_flight, 
+                self.stats.timeout_rate, self.stats.p95_ms);
+            self.cancel();
+        }
 
         let now = Instant::now();
         let dt = now.duration_since(self.sampled_at).as_secs_f64();
 
-        // Lissage : ne mettre à jour les taux que si dt >= 0.3s pour éviter les valeurs erratiques
-        // Réduit de 0.5s à 0.3s pour être plus réactif
-        if dt >= 0.3 {
-            let d_proc = verified.saturating_sub(self.prev_processed);
-            let d_req = requests_done.saturating_sub(self.prev_requests);
-
-            // Calculer les taux instantanés
-            let instant_proc_rate = d_proc as f64 / dt;
-            let instant_req_rate = d_req as f64 / dt;
-            
-            // Lissage exponentiel avec alpha=0.4 (40% nouveau, 60% ancien) pour plus de réactivité
-            let alpha = 0.4;
-            self.stats.processed_per_s = alpha * instant_proc_rate + (1.0 - alpha) * self.stats.processed_per_s;
-            self.stats.requests_per_s = alpha * instant_req_rate + (1.0 - alpha) * self.stats.requests_per_s;
-            
-            // Mettre à jour les références seulement quand on calcule les taux
-            self.sampled_at = now;
-            self.prev_processed = verified;
-            self.prev_requests = requests_done;
-        }
-
-        // Stats courantes
         self.stats.processed = verified;
+        self.stats.urls_processed = processed_urls;
+
+        self.stats.pct = if self.total_urls > 0 {
+            (processed_urls as f64 / self.total_urls as f64 * 100.0).min(100.0)
+        } else {
+            0.0
+        };
+
+        // Toujours calculer le taux, sans condition de temps minimum
+        let d_proc = processed_urls.saturating_sub(self.prev_processed_urls);
+        let d_req = requests_done.saturating_sub(self.prev_requests);
+
+        // Si dt est trop petit, utiliser une valeur minimale pour éviter division par zéro
+        let safe_dt = dt.max(0.1);
+        
+        let instant_proc_rate = d_proc as f64 / safe_dt;
+        let instant_req_rate = d_req as f64 / safe_dt;
+        
+        // Lissage exponentiel avec alpha=0.4 (40% nouveau, 60% ancien) pour plus de réactivité
+        let alpha = 0.4;
+        self.stats.processed_per_s = alpha * instant_proc_rate + (1.0 - alpha) * self.stats.processed_per_s;
+        self.stats.requests_per_s = alpha * instant_req_rate + (1.0 - alpha) * self.stats.requests_per_s;
+        
+        // Mettre à jour les références à chaque sample
+        self.sampled_at = now;
+        self.prev_processed_urls = processed_urls;
+        self.prev_requests = requests_done;
+
         self.stats.success = verified;
         self.stats.failed = failed;
         self.stats.timeouts = timeout;
         self.stats.requests = requests_done;
         self.stats.vulnerable = vulnerable;
         self.stats.credentials = credentials;
-        
-        // Progression réelle basée sur total_urls
-        self.stats.pct = if self.total_urls > 0 {
-            (requests_done as f64 / self.total_urls as f64 * 100.0).min(100.0)
-        } else {
-            0.0
-        };
 
         if let Some(cc) = self.progress.concurrency.get() {
             let scaler = cc.scaler();
@@ -217,24 +264,18 @@ fn run_pipeline_scan(path: &Path, progress: &Arc<ScanProgress>) -> Result<ScanOu
     
     std::fs::create_dir_all(&run_dir)?;
     
-    // Créer le logger
     let log_path = run_dir.join("logs.txt");
     let logger = Arc::new(Logger::new(&log_path)?);
     let logger_clone = Arc::clone(&logger);
     logger.info("Starting scan pipeline");
     
-    // Charger config Telegram si disponible (2 bots: valid + invalid)
     let telegram_config = crate::telegram::TelegramConfig::load()
         .map(|c| (c.valid_token, c.valid_chat_id, c.invalid_token, c.invalid_chat_id));
     
-    // Lancer runtime tokio
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     
-    // `.to_path_buf()`, pas `.clone()` : `path` est un `&Path` (depuis le correctif
-    // clippy::ptr_arg ci-dessus), et `.clone()` sur un `&Path` clone la *référence*
-    // (donne `&Path`), pas le contenu — `Pipeline::run` a besoin d'un `PathBuf` possédé.
     let path_buf = path.to_path_buf();
     rt.block_on(async move {
         let pipeline = Pipeline::new(run_dir, progress.token.clone(), telegram_config, logger_clone)?;
@@ -244,16 +285,8 @@ fn run_pipeline_scan(path: &Path, progress: &Arc<ScanProgress>) -> Result<ScanOu
     })?;
     
     let elapsed = start.elapsed();
-    // Hôtes avec au moins un finding, pas hôtes vérifiés (§6-E point 14).
     let vulnerable = progress.state.get().map_or(0, |s| s.get_vulnerable());
-
     logger.info(format!("Scan completed: {vulnerable} hosts vulnerable in {elapsed:?}"));
 
     Ok(ScanOutcome::Done { elapsed, vulnerable })
 }
-
-
-
-
-
-

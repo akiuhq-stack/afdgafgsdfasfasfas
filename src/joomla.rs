@@ -1,5 +1,7 @@
 //! Détection et extraction de configuration.php Joomla exposé
 
+#![allow(dead_code)]
+
 use crate::concurrency::ConcurrencyControl;
 use crate::errors::FetchError;
 use crate::fetch::FingerprintPool;

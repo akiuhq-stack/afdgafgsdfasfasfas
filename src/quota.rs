@@ -1,5 +1,7 @@
 //! Quota aggregation — AWS SES, SendGrid, Mailgun, Brevo, Twilio quotas unifiés
 
+#![allow(dead_code)]
+
 use crate::errors::ValidationError;
 
 #[derive(Debug, Clone, Default)]

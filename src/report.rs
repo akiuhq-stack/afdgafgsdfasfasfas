@@ -1,5 +1,7 @@
 //! Reporting — JSONL findings + summary + console
 
+#![allow(dead_code)]
+
 use crate::errors::StateError;
 use crate::types::Finding;
 use serde::{Deserialize, Serialize};
@@ -121,7 +123,6 @@ pub fn print_finding_summary(finding: &Finding) {
     println!();
 }
 
-#[allow(clippy::indexing_slicing)]
 fn mask_value(value: &str) -> String {
     // Utiliser .chars() pour gérer correctement UTF-8
     let chars: Vec<char> = value.chars().collect();
@@ -136,7 +137,7 @@ fn mask_value(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{Score, Secret, SecretId};
+    use crate::types::{Secret, SecretId, Severity};
     use tempfile::tempdir;
 
     #[test]
@@ -150,9 +151,9 @@ mod tests {
         let dir = tempdir().unwrap();
         let findings = dir.path().join("findings.jsonl");
         let summary = dir.path().join("summary.json");
-        
+
         let reporter = Reporter::spawn(findings.clone(), summary.clone()).unwrap();
-        
+
         let secret = Secret {
             id: SecretId(1),
             family: "Test".into(),
@@ -162,11 +163,10 @@ mod tests {
             file_path: None,
             line: 1,
             context: "test".into(),
-            score: Score::new(80),
             entropy: 4.0,
             mail_from: None,
         };
-        
+
         let finding = Finding {
             url: "http://example.com".into(),
             severity: Severity::High,
@@ -176,12 +176,12 @@ mod tests {
             validation: None,
             mail_from: None,
         };
-        
+
         reporter.report_finding(finding);
-        
+
         drop(reporter);
         std::thread::sleep(std::time::Duration::from_millis(200));
-        
+
         assert!(findings.exists());
     }
 }

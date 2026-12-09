@@ -1,5 +1,7 @@
 //! Client HTTP avec repli de schéma, plafond de body et classification d'erreurs.
 
+#![allow(dead_code)]
+
 use crate::body_limits::get_body_limit;
 use crate::config;
 use crate::errors::FetchError;

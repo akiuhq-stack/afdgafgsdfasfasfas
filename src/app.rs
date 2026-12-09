@@ -21,58 +21,27 @@ const TOAST_DURATION: Duration = Duration::from_millis(1800);
 const SPLASH_AUTO_SECS: f32 = 1.5;
 
 pub fn run_tui() -> anyhow::Result<()> {
-    // Capturer l'ID du thread principal pour détecter panics hors-thread
-    let main_thread_id = std::thread::current().id();
-    
-    // Setup panic hook pour gérer BoringSSL CBC et restaurer terminal si nécessaire
-    let default_hook = std::panic::take_hook();
-    
     let mut terminal = ratatui::init();
-    
-    // Hook unique après init : gère CBC + restore conditionnel
-    std::panic::set_hook(Box::new(move |panic_info| {
-        let payload = panic_info.payload();
-        
-        // Cas 1 : Panic BoringSSL CBC (worker thread) - pas de restore
-        if let Some(s) = payload.downcast_ref::<&str>() {
-            if s.contains("EVP_CIPHER_CTX_mode") || s.contains("CIPH_CBC_MODE") {
-                // Pas de restore() - worker thread, TUI continue
-                return;
-            }
-        } else if let Some(s) = payload.downcast_ref::<String>() {
-            if s.contains("EVP_CIPHER_CTX_mode") || s.contains("CIPH_CBC_MODE") {
-                return;
-            }
-        }
-        
-        // Cas 2 : Panic sur thread principal - restaurer terminal
-        if std::thread::current().id() == main_thread_id {
-            ratatui::restore();
-        }
-        
-        // Afficher via hook d'origine
-        default_hook(panic_info);
-    }));
-    
     let result = run_loop(&mut terminal);
     ratatui::restore();
-    
     result
 }
 
 fn run_loop(terminal: &mut ratatui::DefaultTerminal) -> anyhow::Result<()> {
     let mut app = App::default();
-    let tick = Duration::from_millis(200); // Réduit de 50ms à 200ms pour moins de CPU
+    let tick = Duration::from_millis(100); // 100ms = 10 fois par seconde pour plus de réactivité
 
     loop {
         terminal.draw(|f| crate::ui::draw(f, &app))?;
 
-        if event::poll(tick)? {
+        // Toujours ticker en premier
+        app.tick();
+
+        // Puis gérer les events avec un timeout court
+        if event::poll(Duration::from_millis(50))? {
             if let Event::Key(key) = event::read()? {
                 app.on_key(key);
             }
-        } else {
-            app.tick();
         }
 
         if app.should_quit {

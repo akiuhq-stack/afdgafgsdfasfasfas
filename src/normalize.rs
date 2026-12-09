@@ -1,5 +1,7 @@
 //! Normalisation d'URLs — canonisation, décodage, tri query params
 
+#![allow(dead_code)]
+
 use crate::errors::ParseError;
 use std::borrow::Cow;
 

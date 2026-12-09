@@ -1,5 +1,7 @@
 //! Per-host rate limiting with AIMD and circuit breaker
 
+#![allow(dead_code)]
+
 use dashmap::DashMap;
 use governor::{Quota, RateLimiter, DefaultDirectRateLimiter};
 use nonzero_ext::nonzero;

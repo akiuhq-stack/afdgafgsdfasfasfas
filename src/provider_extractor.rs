@@ -1,5 +1,7 @@
 //! Extracteur de credentials provider-aware avec regroupement intelligent
 
+#![allow(dead_code)]
+
 use crate::secrets_patterns::{ProviderSpec, PROVIDERS, PROVIDER_HOST_ONLY, KNOWN_DRIVERS};
 use once_cell::sync::Lazy;
 use regex::Regex;
